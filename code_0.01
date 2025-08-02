@@ -1,0 +1,348 @@
+// ==========================
+// 1. CardData.cs
+// ==========================
+using UnityEngine;
+
+[CreateAssetMenu(fileName = "NewCard", menuName = "Kakerlakenpoker/Card")]
+public class CardData : ScriptableObject
+{
+    public string cardName;
+    public Sprite frontSprite;
+}
+
+// ==========================
+// 2. CardInstance.cs
+// ==========================
+using UnityEngine;
+using Unity.Netcode;
+
+public class CardInstance : NetworkBehaviour
+{
+    public NetworkVariable<FixedString32Bytes> cardName = new();
+    public SpriteRenderer frontRenderer;
+
+    private CardData cardData;
+
+    public void Initialize(CardData data)
+    {
+        cardData = data;
+        cardName.Value = data.cardName;
+        frontRenderer.sprite = data.frontSprite;
+    }
+
+    public CardData GetCardData() => cardData;
+
+    private void OnMouseDown()
+    {
+        if (!IsOwner || !IsMine || GameManager.Instance.CurrentPhase != GamePhase.WaitingForSelection)
+            return;
+
+        if (NetworkManager.Singleton.LocalClientId != GameManager.Instance.GetActivePlayerId())
+            return;
+
+        CardSelectionManager.Instance.SelectCard(this);
+    }
+}
+
+// ==========================
+// 3. PlayerController.cs
+// ==========================
+using UnityEngine;
+using Unity.Netcode;
+using System.Collections.Generic;
+using System.Linq;
+
+public class PlayerController : NetworkBehaviour
+{
+    public ulong PlayerId => OwnerClientId;
+    public string PlayerName => GetComponent<LobbyPlayer>().playerName.Value.ToString();
+
+    public List<string> openCards = new();
+
+    public void AddOpenCard(string cardName)
+    {
+        openCards.Add(cardName);
+    }
+
+    public bool HasFourOfSame()
+    {
+        var groups = openCards.GroupBy(x => x);
+        foreach (var group in groups)
+        {
+            if (group.Count() >= 4)
+                return true;
+        }
+        return false;
+    }
+
+    public bool CanReceiveCardFrom(ulong giverId)
+    {
+        return giverId != OwnerClientId;
+    }
+}
+
+// ==========================
+// 4. GameManager.cs
+// ==========================
+using UnityEngine;
+using Unity.Netcode;
+using System.Collections.Generic;
+using System.Linq;
+
+public enum GamePhase
+{
+    WaitingForSelection,
+    WaitingForTargetChoice,
+    WaitingForDecision,
+    RoundEnd
+}
+
+public class GameManager : NetworkBehaviour
+{
+    public static GameManager Instance;
+
+    public GamePhase CurrentPhase = GamePhase.WaitingForSelection;
+
+    public CardInstance passedCard;
+    public ulong fromPlayerId;
+    public ulong toPlayerId;
+    public string claimedAnimal;
+
+    private Queue<ulong> playerQueue = new();
+    private ulong activePlayerId;
+
+    public Dictionary<ulong, ulong> LastGiverMap = new();
+
+    private void Awake()
+    {
+        Instance = this;
+    }
+
+    public void SendCardToPlayer(CardInstance card, PlayerController targetPlayer, string claim)
+    {
+        if (!IsServer)
+        {
+            SendCardServerRpc(NetworkManager.Singleton.LocalClientId, targetPlayer.PlayerId, card.cardName.Value.ToString(), claim);
+        }
+        else
+        {
+            ProcessCardGive(NetworkManager.Singleton.LocalClientId, targetPlayer.PlayerId, card, claim);
+        }
+    }
+
+    [ServerRpc(RequireOwnership = false)]
+    private void SendCardServerRpc(ulong fromPlayerId, ulong toPlayerId, string realAnimal, string claimedAnimal)
+    {
+        var card = FindCardInstanceByName(realAnimal, fromPlayerId);
+        if (card != null)
+        {
+            ProcessCardGive(fromPlayerId, toPlayerId, card, claimedAnimal);
+        }
+    }
+
+    private CardInstance FindCardInstanceByName(string name, ulong ownerId)
+    {
+        var allCards = FindObjectsOfType<CardInstance>();
+        return allCards.FirstOrDefault(card => card.OwnerClientId == ownerId && card.cardName.Value.ToString() == name);
+    }
+
+    public void ProcessCardGive(ulong from, ulong to, CardInstance card, string claim)
+    {
+        passedCard = card;
+        fromPlayerId = from;
+        toPlayerId = to;
+        claimedAnimal = claim;
+        CurrentPhase = GamePhase.WaitingForDecision;
+
+        if (NetworkManager.Singleton.LocalClientId == to)
+            DecisionUI.Instance.ShowDecision(claim);
+    }
+
+    public void SendDecision(bool believe)
+    {
+        if (IsServer)
+            ResolveDecision(believe);
+        else
+            SendDecisionServerRpc(believe);
+    }
+
+    [ServerRpc(RequireOwnership = false)]
+    private void SendDecisionServerRpc(bool believe)
+    {
+        ResolveDecision(believe);
+    }
+
+    public void ResolveDecision(bool believed)
+    {
+        bool wasTruth = passedCard.cardName.Value.ToString() == claimedAnimal;
+        bool cardGoesToSender = (believed && wasTruth) || (!believed && !wasTruth);
+
+        ulong receiverId = cardGoesToSender ? fromPlayerId : toPlayerId;
+        var receiver = GetPlayerById(receiverId);
+
+        passedCard.NetworkObject.RemoveOwnership();
+        passedCard.NetworkObject.ChangeOwnership(receiverId);
+        passedCard.GetComponent<SpriteRenderer>().enabled = true;
+
+        receiver.AddOpenCard(passedCard.cardName.Value.ToString());
+
+        if (receiver.HasFourOfSame())
+        {
+            ShowGameOver(receiverId);
+            return;
+        }
+
+        CurrentPhase = GamePhase.RoundEnd;
+        StartNewTurn(receiverId);
+    }
+
+    private void ShowGameOver(ulong loserId)
+    {
+        CurrentPhase = GamePhase.RoundEnd;
+        string loserName = GetPlayerById(loserId).PlayerName;
+        GameStatusUI.Instance.SetText($"{loserName} hat verloren!");
+    }
+
+    private void StartNewTurn(ulong nextStartId)
+    {
+        activePlayerId = nextStartId;
+        GameStatusUI.Instance.SetText($"{GetPlayerById(activePlayerId).PlayerName} beginnt die nächste Runde.");
+        CurrentPhase = GamePhase.WaitingForSelection;
+    }
+
+    private PlayerController GetPlayerById(ulong id)
+    {
+        return FindObjectsOfType<PlayerController>().FirstOrDefault(p => p.OwnerClientId == id);
+    }
+
+    public ulong GetActivePlayerId() => activePlayerId;
+}
+
+// ==========================
+// 5. CardSelectionManager.cs
+// ==========================
+using UnityEngine;
+using TMPro;
+using Unity.Netcode;
+
+public class CardSelectionManager : MonoBehaviour
+{
+    public static CardSelectionManager Instance;
+
+    private CardInstance selectedCard;
+    private PlayerController currentTarget;
+
+    public TMP_Dropdown animalTypeDropdown;
+    public TMP_Text infoText;
+
+    private void Awake()
+    {
+        Instance = this;
+    }
+
+    private void Update()
+    {
+        if (selectedCard != null && Input.GetMouseButtonDown(0))
+        {
+            Ray ray = Camera.main.ScreenPointToRay(Input.mousePosition);
+            if (Physics.Raycast(ray, out RaycastHit hit))
+            {
+                var player = hit.collider.GetComponent<PlayerController>();
+                if (player != null && player != NetworkManager.Singleton.LocalClient.PlayerObject.GetComponent<PlayerController>())
+                {
+                    if (!GameManager.Instance.LastGiverMap.TryGetValue(player.PlayerId, out ulong lastGiver) ||
+                        lastGiver != NetworkManager.Singleton.LocalClientId)
+                    {
+                        currentTarget = player;
+                        SubmitCardToPlayer();
+                    }
+                    else
+                    {
+                        infoText.text = "Du kannst die Karte nicht an den vorherigen Geber zurückgeben!";
+                    }
+                }
+            }
+        }
+    }
+
+    public void SelectCard(CardInstance card)
+    {
+        selectedCard = card;
+        infoText.text = "Klicke auf einen Spieler, um die Karte weiterzugeben.";
+    }
+
+    private void SubmitCardToPlayer()
+    {
+        string claimedAnimal = animalTypeDropdown.options[animalTypeDropdown.value].text;
+        GameManager.Instance.SendCardToPlayer(selectedCard, currentTarget, claimedAnimal);
+        selectedCard = null;
+        currentTarget = null;
+        infoText.text = "Karte wurde weitergegeben.";
+    }
+}
+
+// ==========================
+// 6. DecisionUI.cs
+// ==========================
+using UnityEngine;
+using UnityEngine.UI;
+using TMPro;
+
+public class DecisionUI : MonoBehaviour
+{
+    public static DecisionUI Instance;
+
+    public GameObject panel;
+    public TMP_Text questionText;
+    public Button believeButton;
+    public Button doubtButton;
+
+    private void Awake()
+    {
+        Instance = this;
+        panel.SetActive(false);
+    }
+
+    public void ShowDecision(string claim)
+    {
+        questionText.text = $"Der Spieler sagt: Es ist eine {claim}. Was glaubst du?";
+        panel.SetActive(true);
+
+        believeButton.onClick.RemoveAllListeners();
+        doubtButton.onClick.RemoveAllListeners();
+
+        believeButton.onClick.AddListener(() =>
+        {
+            panel.SetActive(false);
+            GameManager.Instance.SendDecision(true);
+        });
+
+        doubtButton.onClick.AddListener(() =>
+        {
+            panel.SetActive(false);
+            GameManager.Instance.SendDecision(false);
+        });
+    }
+}
+
+// ==========================
+// 7. GameStatusUI.cs
+// ==========================
+using UnityEngine;
+using TMPro;
+
+public class GameStatusUI : MonoBehaviour
+{
+    public static GameStatusUI Instance;
+    public TMP_Text statusText;
+
+    private void Awake()
+    {
+        Instance = this;
+    }
+
+    public void SetText(string message)
+    {
+        statusText.text = message;
+    }
+}
